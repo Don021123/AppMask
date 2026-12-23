@@ -45,13 +45,9 @@ typedef NS_ENUM(NSInteger, AMJSection) {
     self.realSummary = AMHooksRealDeviceSummary();
 
     self.fieldDefs = @[
-        @{ @"key": @"deviceModel",   @"label": @"设备类型", @"placeholder": @"留空保持原样 (如 iPhone)" },
-        @{ @"key": @"machine",       @"label": @"hw.machine", @"placeholder": @"如 iPhone17,2" },
-        @{ @"key": @"board",         @"label": @"hw.model", @"placeholder": @"如 D94AP" },
-        @{ @"key": @"osVersion",     @"label": @"iOS 版本", @"placeholder": @"留空防闪退 (如 18.2)" },
-        @{ @"key": @"osBuild",       @"label": @"Build 号", @"placeholder": @"如 22C152" },
-        @{ @"key": @"darwinRelease", @"label": @"Darwin 版本", @"placeholder": @"如 24.2.0" },
-        @{ @"key": @"kernelVersion", @"label": @"内核字符串", @"placeholder": @"Darwin Kernel Version ..." },
+        @{ @"key": @"deviceModel", @"label": @"设备类型",   @"placeholder": @"iPhone / iPad" },
+        @{ @"key": @"machine",     @"label": @"hw.machine", @"placeholder": @"如 iPhone19,7" },
+        @{ @"key": @"board",       @"label": @"hw.model",   @"placeholder": @"如 V64sAP" },
     ];
 
     NSDictionary *cfg = [[AMConfig shared] loadConfig];
@@ -102,7 +98,17 @@ typedef NS_ENUM(NSInteger, AMJSection) {
     }
     self.radioSegment.enabled = (self.networkSegment.selectedSegmentIndex == 1);
 
-    self.selectedPresetTitle = @"点击套用预设";
+    self.selectedPresetTitle = [self matchingPresetTitleForMachine:cfg[@"machine"]] ?: @"点击选择旗舰机型";
+}
+
+- (nullable NSString *)matchingPresetTitleForMachine:(NSString *)machine {
+    if (![machine isKindOfClass:[NSString class]] || !machine.length) return nil;
+    for (NSDictionary *preset in [[AMConfig shared] devicePresets]) {
+        if ([preset[@"machine"] isEqualToString:machine]) {
+            return preset[@"title"];
+        }
+    }
+    return @"自定义机型";
 }
 
 - (void)onClose {
@@ -164,7 +170,7 @@ typedef NS_ENUM(NSInteger, AMJSection) {
 
 - (void)onSaveOnly {
     if ([self persistAndApplyShowingError]) {
-        [self showAlert:@"已保存" message:@"新参数已写入并实时更新内存状态；若需触发登录/在线状态重新上报，请彻底重启本应用。"];
+        [self showAlert:@"已保存" message:@"新参数已写入并实时生效；若需触发登录/在线状态重新上报，请彻底重启本应用。"];
     }
 }
 
@@ -193,7 +199,7 @@ typedef NS_ENUM(NSInteger, AMJSection) {
         self.networkSegment.selectedSegmentIndex = 0;
         self.radioSegment.selectedSegmentIndex = 0;
         self.radioSegment.enabled = NO;
-        self.selectedPresetTitle = @"已清空";
+        self.selectedPresetTitle = @"点击选择旗舰机型";
         AMHooksApplyConfig([[AMConfig shared] loadConfig]);
         [self.tableView reloadData];
     }]];
@@ -205,8 +211,8 @@ typedef NS_ENUM(NSInteger, AMJSection) {
 
 - (void)onPickPresetAtIndexPath:(NSIndexPath *)indexPath {
     NSArray *presets = [[AMConfig shared] devicePresets];
-    UIAlertController *sheet = [UIAlertController alertControllerWithTitle:@"选择机型与系统预设"
-                                                                   message:@"QQ 等应用建议优先选“仅改机型”预设，避免系统版本变高引发 API 闪退。"
+    UIAlertController *sheet = [UIAlertController alertControllerWithTitle:@"选择旗舰机型预设"
+                                                                   message:@"仅伪装机型硬件标识，保留本机真实 iOS 版本不闪退"
                                                             preferredStyle:UIAlertControllerStyleActionSheet];
     for (NSDictionary *preset in presets) {
         [sheet addAction:[UIAlertAction actionWithTitle:preset[@"title"]
@@ -221,7 +227,7 @@ typedef NS_ENUM(NSInteger, AMJSection) {
             [self.tableView reloadSections:[NSIndexSet indexSetWithIndex:AMJSectionPreset] withRowAnimation:UITableViewRowAnimationNone];
         }]];
     }
-    [sheet addAction:[UIAlertAction actionWithTitle:@"清空机型字段（仅保留网络伪装）"
+    [sheet addAction:[UIAlertAction actionWithTitle:@"清空机型（仅伪装网络）"
                                               style:UIAlertActionStyleDestructive
                                             handler:^(UIAlertAction *action) {
         self.selectedPresetTitle = @"仅伪装网络";
@@ -264,8 +270,8 @@ typedef NS_ENUM(NSInteger, AMJSection) {
 - (NSString *)tableView:(UITableView *)tableView titleForHeaderInSection:(NSInteger)section {
     switch (section) {
         case AMJSectionStatus:  return self.realSummary;
-        case AMJSectionPreset:  return @"快速套用预设";
-        case AMJSectionDevice:  return @"机型与内核参数（留空则保持真实值）";
+        case AMJSectionPreset:  return @"快速选择旗舰机型";
+        case AMJSectionDevice:  return @"机型参数（可自定义，留空保持真实）";
         case AMJSectionNetwork: return @"网络与信号伪装";
         default: return nil;
     }
@@ -276,7 +282,7 @@ typedef NS_ENUM(NSInteger, AMJSection) {
         return [NSString stringWithFormat:@"当前宿主：%@\n呼出方式：任意页面三指双击屏幕", NSBundle.mainBundle.bundleIdentifier ?: @"未知"];
     }
     if (section == AMJSectionNetwork) {
-        return @"提示：修改 QQ 在线状态后，建议“保存并退出”重开；若好友侧未刷新，可手动切一次“离开 → 在线”。";
+        return @"提示：修改 QQ 在线状态后，建议点击“保存并退出”重开；若好友侧未刷新，可手动切一次“离开 → 在线”。";
     }
     return nil;
 }
@@ -293,7 +299,7 @@ typedef NS_ENUM(NSInteger, AMJSection) {
     if (indexPath.section == AMJSectionPreset) {
         UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleValue1 reuseIdentifier:nil];
         cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
-        cell.textLabel.text = @"机型 / 系统预设";
+        cell.textLabel.text = @"旗舰机型预设";
         cell.detailTextLabel.text = self.selectedPresetTitle;
         return cell;
     }

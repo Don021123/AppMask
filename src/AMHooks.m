@@ -20,20 +20,15 @@ typedef struct {
     BOOL enabled;
     char machine[64];
     char board[64];
-    char osVersion[32];
-    char osBuild[32];
-    char darwinRel[32];
-    char kernelVer[256];
     char deviceModel[64];
     int networkMode; // 0 = 原样, 1 = 蜂窝, 2 = Wi-Fi
-    NSOperatingSystemVersion parsedOSVer;
 } AMHookState;
 
 static os_unfair_lock gStateLock = OS_UNFAIR_LOCK_INIT;
 static AMHookState gState;
 static NSString *gRadioTech = nil;
 
-// 真实原始函数指针（在 fishhook 之前直接绑定，杜绝递归）
+// 真实原始函数指针
 static int (*orig_sysctlbyname)(const char *, void *, size_t *, void *, size_t) = NULL;
 static int (*orig_sysctl)(int *, u_int, void *, size_t *, void *, size_t) = NULL;
 static int (*orig_uname)(struct utsname *) = NULL;
@@ -45,13 +40,9 @@ static bool (*orig_nw_path_uses_interface_type)(void *, int) = NULL;
 // 真实 ObjC IMP
 typedef NSString *(*StrIMP)(id, SEL);
 typedef NSDictionary *(*DictIMP)(id, SEL);
-typedef NSOperatingSystemVersion (*OSVerIMP)(id, SEL);
 
-static StrIMP orig_UIDevice_systemVersion = NULL;
 static StrIMP orig_UIDevice_model = NULL;
 static StrIMP orig_UIDevice_localizedModel = NULL;
-static OSVerIMP orig_NSProcessInfo_osVersion = NULL;
-static StrIMP orig_NSProcessInfo_osVersionString = NULL;
 static DictIMP orig_CT_serviceRadioTech = NULL;
 static StrIMP orig_CT_currentRadioTech = NULL;
 
@@ -94,26 +85,11 @@ void AMHooksApplyConfig(NSDictionary<NSString *, id> *cfg) {
 
     NSString *machine = [cfg[@"machine"] isKindOfClass:[NSString class]] ? cfg[@"machine"] : nil;
     NSString *board   = [cfg[@"board"] isKindOfClass:[NSString class]] ? cfg[@"board"] : nil;
-    NSString *osVer   = [cfg[@"osVersion"] isKindOfClass:[NSString class]] ? cfg[@"osVersion"] : nil;
-    NSString *osBuild = [cfg[@"osBuild"] isKindOfClass:[NSString class]] ? cfg[@"osBuild"] : nil;
-    NSString *darwin  = [cfg[@"darwinRelease"] isKindOfClass:[NSString class]] ? cfg[@"darwinRelease"] : nil;
-    NSString *kVer    = [cfg[@"kernelVersion"] isKindOfClass:[NSString class]] ? cfg[@"kernelVersion"] : nil;
     NSString *model   = [cfg[@"deviceModel"] isKindOfClass:[NSString class]] ? cfg[@"deviceModel"] : nil;
 
     if (machine.length) strlcpy(next.machine, machine.UTF8String, sizeof(next.machine));
     if (board.length)   strlcpy(next.board, board.UTF8String, sizeof(next.board));
-    if (osVer.length)   strlcpy(next.osVersion, osVer.UTF8String, sizeof(next.osVersion));
-    if (osBuild.length) strlcpy(next.osBuild, osBuild.UTF8String, sizeof(next.osBuild));
-    if (darwin.length)  strlcpy(next.darwinRel, darwin.UTF8String, sizeof(next.darwinRel));
-    if (kVer.length)    strlcpy(next.kernelVer, kVer.UTF8String, sizeof(next.kernelVer));
     if (model.length)   strlcpy(next.deviceModel, model.UTF8String, sizeof(next.deviceModel));
-
-    if (osVer.length) {
-        NSArray<NSString *> *parts = [osVer componentsSeparatedByString:@"."];
-        next.parsedOSVer.majorVersion = parts.count > 0 ? parts[0].integerValue : 0;
-        next.parsedOSVer.minorVersion = parts.count > 1 ? parts[1].integerValue : 0;
-        next.parsedOSVer.patchVersion = parts.count > 2 ? parts[2].integerValue : 0;
-    }
 
     NSString *netMode = [cfg[@"networkMode"] isKindOfClass:[NSString class]] ? cfg[@"networkMode"] : @"default";
     NSString *radioTech = nil;
@@ -151,10 +127,7 @@ static NSString *readRealSysctl(const char *name) {
 
 NSString *AMHooksRealDeviceSummary(void) {
     NSString *machine = readRealSysctl("hw.machine");
-    NSString *build = readRealSysctl("kern.osversion");
-    NSString *osVer = orig_UIDevice_systemVersion
-        ? orig_UIDevice_systemVersion([UIDevice currentDevice], @selector(systemVersion))
-        : [UIDevice currentDevice].systemVersion;
+    NSString *osVer = [UIDevice currentDevice].systemVersion ?: @"?";
 
     NSString *netStr = @"未知";
     struct sockaddr_in zeroAddr;
@@ -174,7 +147,7 @@ NSString *AMHooksRealDeviceSummary(void) {
         CFRelease(reach);
     }
 
-    return [NSString stringWithFormat:@"本机真实：%@ · iOS %@ (%@) · %@", machine, osVer ?: @"?", build, netStr];
+    return [NSString stringWithFormat:@"本机真实：%@ · iOS %@ · %@", machine, osVer, netStr];
 }
 
 // ================= 3. C 层 Hook 实现 =================
@@ -204,32 +177,21 @@ static int hook_sysctlbyname(const char *name, void *oldp, size_t *oldlenp, void
     if (name) {
         AMHookState s = snapshotState();
         if (s.enabled) {
-            if (s.machine[0] && strcmp(name, "hw.machine") == 0)       return write_sysctl_str(s.machine, oldp, oldlenp);
-            if (s.board[0] && strcmp(name, "hw.model") == 0)           return write_sysctl_str(s.board, oldp, oldlenp);
-            if (s.osBuild[0] && strcmp(name, "kern.osversion") == 0)   return write_sysctl_str(s.osBuild, oldp, oldlenp);
-            if (s.darwinRel[0] && strcmp(name, "kern.osrelease") == 0) return write_sysctl_str(s.darwinRel, oldp, oldlenp);
-            if (s.kernelVer[0] && strcmp(name, "kern.version") == 0)   return write_sysctl_str(s.kernelVer, oldp, oldlenp);
+            if (s.machine[0] && strcmp(name, "hw.machine") == 0) return write_sysctl_str(s.machine, oldp, oldlenp);
+            if (s.board[0] && strcmp(name, "hw.model") == 0)     return write_sysctl_str(s.board, oldp, oldlenp);
         }
     }
     return orig_sysctlbyname(name, oldp, oldlenp, newp, newlen);
 }
 
 static int hook_sysctl(int *name, u_int namelen, void *oldp, size_t *oldlenp, void *newp, size_t newlen) {
-    if (name && namelen >= 2) {
+    if (name && namelen >= 2 && name[0] == CTL_HW) {
         AMHookState s = snapshotState();
         if (s.enabled) {
-            if (name[0] == CTL_HW) {
-                if (name[1] == HW_MACHINE && s.machine[0]) return write_sysctl_str(s.machine, oldp, oldlenp);
+            if (name[1] == HW_MACHINE && s.machine[0]) return write_sysctl_str(s.machine, oldp, oldlenp);
 #ifdef HW_MODEL
-                if (name[1] == HW_MODEL && s.board[0])     return write_sysctl_str(s.board, oldp, oldlenp);
+            if (name[1] == HW_MODEL && s.board[0])     return write_sysctl_str(s.board, oldp, oldlenp);
 #endif
-            } else if (name[0] == CTL_KERN) {
-                if (name[1] == KERN_OSRELEASE && s.darwinRel[0]) return write_sysctl_str(s.darwinRel, oldp, oldlenp);
-                if (name[1] == KERN_VERSION && s.kernelVer[0])   return write_sysctl_str(s.kernelVer, oldp, oldlenp);
-#ifdef KERN_OSVERSION
-                if (name[1] == KERN_OSVERSION && s.osBuild[0])   return write_sysctl_str(s.osBuild, oldp, oldlenp);
-#endif
-            }
         }
     }
     return orig_sysctl(name, namelen, oldp, oldlenp, newp, newlen);
@@ -239,10 +201,8 @@ static int hook_uname(struct utsname *buf) {
     int ret = orig_uname(buf);
     if (ret == 0 && buf) {
         AMHookState s = snapshotState();
-        if (s.enabled) {
-            if (s.machine[0])   strlcpy(buf->machine, s.machine, sizeof(buf->machine));
-            if (s.darwinRel[0]) strlcpy(buf->release, s.darwinRel, sizeof(buf->release));
-            if (s.kernelVer[0]) strlcpy(buf->version, s.kernelVer, sizeof(buf->version));
+        if (s.enabled && s.machine[0]) {
+            strlcpy(buf->machine, s.machine, sizeof(buf->machine));
         }
     }
     return ret;
@@ -293,14 +253,6 @@ static bool hook_nw_path_uses_interface_type(void *path, int interface_type) {
 
 // ================= 4. Objective-C 层 Hook 实现 =================
 
-static NSString *hook_UIDevice_systemVersion(id self, SEL _cmd) {
-    AMHookState s = snapshotState();
-    if (s.enabled && s.osVersion[0]) {
-        return [NSString stringWithUTF8String:s.osVersion];
-    }
-    return orig_UIDevice_systemVersion(self, _cmd);
-}
-
 static NSString *hook_UIDevice_model(id self, SEL _cmd) {
     AMHookState s = snapshotState();
     if (s.enabled && s.deviceModel[0]) {
@@ -315,22 +267,6 @@ static NSString *hook_UIDevice_localizedModel(id self, SEL _cmd) {
         return [NSString stringWithUTF8String:s.deviceModel];
     }
     return orig_UIDevice_localizedModel(self, _cmd);
-}
-
-static NSOperatingSystemVersion hook_NSProcessInfo_osVersion(id self, SEL _cmd) {
-    AMHookState s = snapshotState();
-    if (s.enabled && s.parsedOSVer.majorVersion > 0) {
-        return s.parsedOSVer;
-    }
-    return orig_NSProcessInfo_osVersion(self, _cmd);
-}
-
-static NSString *hook_NSProcessInfo_osVersionString(id self, SEL _cmd) {
-    AMHookState s = snapshotState();
-    if (s.enabled && s.osVersion[0] && s.osBuild[0]) {
-        return [NSString stringWithFormat:@"Version %s (Build %s)", s.osVersion, s.osBuild];
-    }
-    return orig_NSProcessInfo_osVersionString(self, _cmd);
 }
 
 static NSDictionary *hook_CT_serviceRadioTech(id self, SEL _cmd) {
@@ -374,7 +310,6 @@ static void swizzleInstanceMethod(Class cls, SEL sel, IMP newImp, IMP *outOrigIm
 void AMHooksInstall(void) {
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
-        // 1. 绑定真实原始 C 函数
         orig_sysctlbyname = sysctlbyname;
         orig_sysctl = sysctl;
         orig_uname = uname;
@@ -383,7 +318,6 @@ void AMHooksInstall(void) {
         orig_CNCopyCurrentNetworkInfo = CNCopyCurrentNetworkInfo;
         orig_nw_path_uses_interface_type = (bool (*)(void *, int))dlsym(RTLD_DEFAULT, "nw_path_uses_interface_type");
 
-        // 2. 通过加固版 fishhook 替换宿主 App 及其内嵌框架的符号表
         struct am_rebinding rebs[] = {
             { "sysctlbyname", (void *)hook_sysctlbyname, NULL },
             { "sysctl", (void *)hook_sysctl, NULL },
@@ -395,18 +329,10 @@ void AMHooksInstall(void) {
         };
         am_rebind_symbols(rebs, sizeof(rebs) / sizeof(rebs[0]));
 
-        // 3. 原生 Runtime Swizzling 接管 Objective-C 层
-        swizzleInstanceMethod([UIDevice class], @selector(systemVersion),
-                              (IMP)hook_UIDevice_systemVersion, (IMP *)&orig_UIDevice_systemVersion);
         swizzleInstanceMethod([UIDevice class], @selector(model),
                               (IMP)hook_UIDevice_model, (IMP *)&orig_UIDevice_model);
         swizzleInstanceMethod([UIDevice class], @selector(localizedModel),
                               (IMP)hook_UIDevice_localizedModel, (IMP *)&orig_UIDevice_localizedModel);
-
-        swizzleInstanceMethod([NSProcessInfo class], @selector(operatingSystemVersion),
-                              (IMP)hook_NSProcessInfo_osVersion, (IMP *)&orig_NSProcessInfo_osVersion);
-        swizzleInstanceMethod([NSProcessInfo class], @selector(operatingSystemVersionString),
-                              (IMP)hook_NSProcessInfo_osVersionString, (IMP *)&orig_NSProcessInfo_osVersionString);
 
         swizzleInstanceMethod([CTTelephonyNetworkInfo class], @selector(serviceCurrentRadioAccessTechnology),
                               (IMP)hook_CT_serviceRadioTech, (IMP *)&orig_CT_serviceRadioTech);

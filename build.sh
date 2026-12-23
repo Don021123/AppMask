@@ -29,7 +29,6 @@ xcrun -sdk iphoneos clang \
   src/Entry.m \
   -o "${OUT_DYLIB}"
 
-# Ad-hoc sign so TrollFools can inspect and re-sign cleanly
 if command -v ldid >/dev/null 2>&1; then
   ldid -S "${OUT_DYLIB}"
 else

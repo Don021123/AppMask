@@ -154,7 +154,6 @@ static void perform_rebinding_with_section(struct am_rebindings_entry *rebinding
                                                           FALSE,
                                                           VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY);
                             if (kr != KERN_SUCCESS) {
-                                // Safely abort patching this section instead of crashing
                                 return;
                             }
                             prot_changed = true;
@@ -184,9 +183,7 @@ static void rebind_symbols_for_image(struct am_rebindings_entry *rebindings,
                                      const struct mach_header *header,
                                      intptr_t slide) {
     if (!header || !rebindings) return;
-    // Skip our own dylib so orig_* calls never recurse
     if ((const void *)header == self_image_base()) return;
-    // Skip dyld shared cache system libraries (avoids iOS 15–17+ PAC/__AUTH_CONST faults)
     if ((header->flags & MH_DYLIB_IN_CACHE) != 0) return;
 
     Dl_info info;
