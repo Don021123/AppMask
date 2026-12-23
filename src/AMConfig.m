@@ -18,6 +18,7 @@
     }
     return [[appSupport stringByAppendingPathComponent:AM_STORAGE_DIR_NAME]
             stringByAppendingPathComponent:AM_STORAGE_FILE_NAME];
+}
 
 - (NSDictionary<NSString *, id> *)loadConfig {
     NSString *path = [self configFilePath];
