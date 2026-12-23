@@ -16,8 +16,8 @@
     if (!appSupport.length) {
         appSupport = [NSHomeDirectory() stringByAppendingPathComponent:@"Library/Application Support"];
     }
-    return [[appSupport stringByAppendingPathComponent:@"AppMask"] stringByAppendingPathComponent:@"config.plist"];
-}
+    return [[appSupport stringByAppendingPathComponent:AM_STORAGE_DIR_NAME]
+            stringByAppendingPathComponent:AM_STORAGE_FILE_NAME];
 
 - (NSDictionary<NSString *, id> *)loadConfig {
     NSString *path = [self configFilePath];
