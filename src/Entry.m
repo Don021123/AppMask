@@ -26,6 +26,12 @@ static const void *kAMGestureAttachedKey = &kAMGestureAttachedKey;
 
 - (void)attachGestureToWindow:(UIWindow *)window {
     if (!window || ![window isKindOfClass:[UIWindow class]]) return;
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self attachGestureToWindow:window];
+        });
+        return;
+    }
     if (objc_getAssociatedObject(window, kAMGestureAttachedKey)) return;
 
     NSString *clsName = NSStringFromClass([window class]);
@@ -124,29 +130,6 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
 
 @end
 
-typedef void (*WinVoidIMP)(id, SEL);
-static WinVoidIMP orig_UIWindow_makeKeyAndVisible = NULL;
-static WinVoidIMP orig_UIWindow_becomeKeyWindow = NULL;
-
-static void hook_UIWindow_makeKeyAndVisible(id self, SEL _cmd) {
-    if (orig_UIWindow_makeKeyAndVisible) orig_UIWindow_makeKeyAndVisible(self, _cmd);
-    [[AMGestureManager shared] attachGestureToWindow:(UIWindow *)self];
-}
-
-static void hook_UIWindow_becomeKeyWindow(id self, SEL _cmd) {
-    if (orig_UIWindow_becomeKeyWindow) orig_UIWindow_becomeKeyWindow(self, _cmd);
-    [[AMGestureManager shared] attachGestureToWindow:(UIWindow *)self];
-}
-
-static void swizzleWindowMethod(SEL sel, IMP newImp, IMP *outOrig) {
-    Method m = class_getInstanceMethod([UIWindow class], sel);
-    if (!m) return;
-    if (outOrig) *outOrig = method_getImplementation(m);
-    if (!class_addMethod([UIWindow class], sel, newImp, method_getTypeEncoding(m))) {
-        method_setImplementation(m, newImp);
-    }
-}
-
 __attribute__((constructor))
 static void AMJailedEntry(void) {
     @autoreleasepool {
@@ -154,17 +137,31 @@ static void AMJailedEntry(void) {
         AMHooksApplyConfig(cfg);
         AMHooksInstall();
 
-        swizzleWindowMethod(@selector(makeKeyAndVisible),
-                            (IMP)hook_UIWindow_makeKeyAndVisible,
-                            (IMP *)&orig_UIWindow_makeKeyAndVisible);
-        swizzleWindowMethod(@selector(becomeKeyWindow),
-                            (IMP)hook_UIWindow_becomeKeyWindow,
-                            (IMP *)&orig_UIWindow_becomeKeyWindow);
+        NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
+        NSOperationQueue *mainQ = [NSOperationQueue mainQueue];
 
-        [[NSNotificationCenter defaultCenter] addObserverForName:UIApplicationDidBecomeActiveNotification
-                                                          object:nil
-                                                           queue:[NSOperationQueue mainQueue]
-                                                      usingBlock:^(NSNotification *note) {
+        [nc addObserverForName:UIWindowDidBecomeKeyNotification
+                        object:nil
+                         queue:mainQ
+                    usingBlock:^(NSNotification *note) {
+            if ([note.object isKindOfClass:[UIWindow class]]) {
+                [[AMGestureManager shared] attachGestureToWindow:(UIWindow *)note.object];
+            }
+        }];
+
+        [nc addObserverForName:UIWindowDidBecomeVisibleNotification
+                        object:nil
+                         queue:mainQ
+                    usingBlock:^(NSNotification *note) {
+            if ([note.object isKindOfClass:[UIWindow class]]) {
+                [[AMGestureManager shared] attachGestureToWindow:(UIWindow *)note.object];
+            }
+        }];
+
+        [nc addObserverForName:UIApplicationDidBecomeActiveNotification
+                        object:nil
+                         queue:mainQ
+                    usingBlock:^(NSNotification *note) {
             [[AMGestureManager shared] attachGestureToAllWindows];
         }];
     }
