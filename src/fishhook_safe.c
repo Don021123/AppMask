@@ -1,16 +1,18 @@
 #include "fishhook_safe.h"
 
+#include <dispatch/dispatch.h>
 #include <dlfcn.h>
+#include <mach-o/dyld.h>
+#include <mach-o/loader.h>
+#include <mach-o/nlist.h>
+#include <mach/mach.h>
+#include <mach/vm_map.h>
+#include <mach/vm_region.h>
+#include <os/lock.h>
 #include <stdbool.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/types.h>
-#include <mach/mach.h>
-#include <mach/vm_map.h>
-#include <mach/vm_region.h>
-#include <mach-o/dyld.h>
-#include <mach-o/loader.h>
-#include <mach-o/nlist.h>
 
 #ifndef SEG_DATA_CONST
 #define SEG_DATA_CONST "__DATA_CONST"
@@ -40,16 +42,19 @@ struct am_rebindings_entry {
     struct am_rebindings_entry *next;
 };
 
+static os_unfair_lock g_list_lock = OS_UNFAIR_LOCK_INIT;
+static os_unfair_lock g_exec_lock = OS_UNFAIR_LOCK_INIT;
 static struct am_rebindings_entry *g_rebindings_head = NULL;
 
 static const void *self_image_base(void) {
     static const void *base = NULL;
-    if (!base) {
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
         Dl_info info;
         if (dladdr((const void *)&self_image_base, &info) && info.dli_fbase) {
             base = info.dli_fbase;
         }
-    }
+    });
     return base;
 }
 
@@ -186,8 +191,11 @@ static void rebind_symbols_for_image(struct am_rebindings_entry *rebindings,
     if ((const void *)header == self_image_base()) return;
     if ((header->flags & MH_DYLIB_IN_CACHE) != 0) return;
 
+    // dladdr 在执行锁外调用，避免与 dyld 内部锁产生 AB-BA 死锁
     Dl_info info;
     if (dladdr(header, &info) == 0) return;
+
+    os_unfair_lock_lock(&g_exec_lock);
 
     segment_command_t *linkedit_segment = NULL;
     struct symtab_command *symtab_cmd = NULL;
@@ -210,6 +218,7 @@ static void rebind_symbols_for_image(struct am_rebindings_entry *rebindings,
     }
 
     if (!symtab_cmd || !dysymtab_cmd || !linkedit_segment || !dysymtab_cmd->nindirectsyms) {
+        os_unfair_lock_unlock(&g_exec_lock);
         return;
     }
 
@@ -245,17 +254,32 @@ static void rebind_symbols_for_image(struct am_rebindings_entry *rebindings,
         }
         cur += cmd->cmdsize;
     }
+
+    os_unfair_lock_unlock(&g_exec_lock);
 }
 
 static void _rebind_symbols_for_image(const struct mach_header *header, intptr_t slide) {
-    rebind_symbols_for_image(g_rebindings_head, header, slide);
+    os_unfair_lock_lock(&g_list_lock);
+    struct am_rebindings_entry *head = g_rebindings_head;
+    os_unfair_lock_unlock(&g_list_lock);
+
+    rebind_symbols_for_image(head, header, slide);
 }
 
 int am_rebind_symbols(struct am_rebinding rebindings[], size_t rebindings_nel) {
+    if (!rebindings || rebindings_nel == 0) return 0;
+
+    // 提前初始化自身镜像基址
+    (void)self_image_base();
+
+    os_unfair_lock_lock(&g_list_lock);
     int retval = prepend_rebindings(&g_rebindings_head, rebindings, rebindings_nel);
+    bool is_first = (retval == 0 && g_rebindings_head && g_rebindings_head->next == NULL);
+    os_unfair_lock_unlock(&g_list_lock);
+
     if (retval < 0) return retval;
 
-    if (!g_rebindings_head->next) {
+    if (is_first) {
         _dyld_register_func_for_add_image(_rebind_symbols_for_image);
     } else {
         uint32_t c = _dyld_image_count();
