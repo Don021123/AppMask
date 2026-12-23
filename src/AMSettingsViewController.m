@@ -57,7 +57,7 @@ typedef NS_ENUM(NSInteger, AMJSection) {
 
     self.textFields = [NSMutableArray arrayWithCapacity:self.fieldDefs.count];
     for (NSDictionary *def in self.fieldDefs) {
-        UITextField *tf = [[UITextField alloc] initWithFrame:CGRectZero];
+        UITextField *tf = [[UITextField alloc] initWithFrame:CGRectMake(0, 0, 0, 0)];
         tf.translatesAutoresizingMaskIntoConstraints = NO;
         tf.textAlignment = NSTextAlignmentRight;
         tf.autocorrectionType = UITextAutocorrectionTypeNo;
