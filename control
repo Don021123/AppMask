@@ -1,0 +1,9 @@
+Package: com.custom.appmask
+Name: AppMask
+Version: 1.1.0
+Architecture: iphoneos-arm64e
+Description: Per-app device and network spoofer with a standalone home screen app for RootHide
+Maintainer: custom
+Author: custom
+Section: Utilities
+Depends: firmware (>= 15.0)
