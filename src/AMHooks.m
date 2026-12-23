@@ -25,26 +25,41 @@ typedef struct {
 } AMHookState;
 
 static os_unfair_lock gStateLock = OS_UNFAIR_LOCK_INIT;
+static os_unfair_lock gDynSymLock = OS_UNFAIR_LOCK_INIT;
+static os_unfair_lock gReachLock = OS_UNFAIR_LOCK_INIT;
+
 static AMHookState gState;
 static NSString *gRadioTech = nil;
+static BOOL gHooksInstalled = NO;
+
+// Reachability 异步回调映射表（raw pointer -> raw callout，避免强引用循环）
+static CFMutableDictionaryRef gReachCallbackMap = NULL;
 
 // 真实原始函数指针
+static void *(*orig_dlsym)(void *, const char *) = NULL;
 static int (*orig_sysctlbyname)(const char *, void *, size_t *, void *, size_t) = NULL;
 static int (*orig_sysctl)(int *, u_int, void *, size_t *, void *, size_t) = NULL;
 static int (*orig_uname)(struct utsname *) = NULL;
 static Boolean (*orig_SCNetworkReachabilityGetFlags)(SCNetworkReachabilityRef, SCNetworkReachabilityFlags *) = NULL;
+static Boolean (*orig_SCNetworkReachabilitySetCallback)(SCNetworkReachabilityRef, SCNetworkReachabilityCallBack, SCNetworkReachabilityContext *) = NULL;
 static CFArrayRef (*orig_CNCopySupportedInterfaces)(void) = NULL;
 static CFDictionaryRef (*orig_CNCopyCurrentNetworkInfo)(CFStringRef) = NULL;
 static bool (*orig_nw_path_uses_interface_type)(void *, int) = NULL;
+static bool (*orig_nw_path_is_expensive)(void *) = NULL;
+static CFTypeRef (*orig_MGCopyAnswer)(CFStringRef) = NULL;
 
 // 真实 ObjC IMP
 typedef NSString *(*StrIMP)(id, SEL);
 typedef NSDictionary *(*DictIMP)(id, SEL);
+typedef void (*HotspotFetchIMP)(id, SEL, void (^)(id));
 
 static StrIMP orig_UIDevice_model = NULL;
 static StrIMP orig_UIDevice_localizedModel = NULL;
+static StrIMP orig_UIDevice_name = NULL;
 static DictIMP orig_CT_serviceRadioTech = NULL;
 static StrIMP orig_CT_currentRadioTech = NULL;
+static StrIMP orig_CT_dataServiceIdentifier = NULL;
+static HotspotFetchIMP orig_NEHotspot_fetch = NULL;
 
 static inline AMHookState snapshotState(void) {
     AMHookState copy;
@@ -103,10 +118,24 @@ void AMHooksApplyConfig(NSDictionary<NSString *, id> *cfg) {
         next.networkMode = 0;
     }
 
+    BOOL shouldNotifyRadio = NO;
     os_unfair_lock_lock(&gStateLock);
+    BOOL netChanged = (gState.enabled != next.enabled) ||
+                      (gState.networkMode != next.networkMode) ||
+                      (gRadioTech != radioTech && ![gRadioTech isEqualToString:radioTech]);
     gState = next;
     gRadioTech = radioTech;
+    shouldNotifyRadio = gHooksInstalled && netChanged;
     os_unfair_lock_unlock(&gStateLock);
+
+    if (shouldNotifyRadio) {
+        if (@available(iOS 12.0, *)) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                [[NSNotificationCenter defaultCenter] postNotificationName:CTServiceRadioAccessTechnologyDidChangeNotification
+                                                                    object:@"0000000100000001"];
+            });
+        }
+    }
 }
 
 // ================= 2. 真实设备信息读取（绕过伪装） =================
@@ -173,12 +202,30 @@ static int write_sysctl_str(const char *val, void *oldp, size_t *oldlenp) {
     return 0;
 }
 
+static inline void applyFakeReachabilityFlags(SCNetworkReachabilityFlags *flags) {
+    if (!flags) return;
+    AMHookState s = snapshotState();
+    if (!s.enabled || s.networkMode == 0) return;
+
+    *flags |= kSCNetworkReachabilityFlagsReachable;
+    *flags &= ~kSCNetworkReachabilityFlagsConnectionRequired;
+    if (s.networkMode == 1) {
+        *flags |= kSCNetworkReachabilityFlagsIsWWAN;
+    } else if (s.networkMode == 2) {
+        *flags &= ~kSCNetworkReachabilityFlagsIsWWAN;
+    }
+}
+
 static int hook_sysctlbyname(const char *name, void *oldp, size_t *oldlenp, void *newp, size_t newlen) {
     if (name) {
         AMHookState s = snapshotState();
         if (s.enabled) {
-            if (s.machine[0] && strcmp(name, "hw.machine") == 0) return write_sysctl_str(s.machine, oldp, oldlenp);
-            if (s.board[0] && strcmp(name, "hw.model") == 0)     return write_sysctl_str(s.board, oldp, oldlenp);
+            if (s.machine[0] && (strcmp(name, "hw.machine") == 0 || strcmp(name, "hw.product") == 0)) {
+                return write_sysctl_str(s.machine, oldp, oldlenp);
+            }
+            if (s.board[0] && (strcmp(name, "hw.model") == 0 || strcmp(name, "hw.target") == 0)) {
+                return write_sysctl_str(s.board, oldp, oldlenp);
+            }
         }
     }
     return orig_sysctlbyname(name, oldp, oldlenp, newp, newlen);
@@ -208,19 +255,85 @@ static int hook_uname(struct utsname *buf) {
     return ret;
 }
 
+static CFTypeRef hook_MGCopyAnswer(CFStringRef key) {
+    if (key && CFGetTypeID(key) == CFStringGetTypeID()) {
+        AMHookState s = snapshotState();
+        if (s.enabled) {
+            if (s.machine[0] && CFEqual(key, CFSTR("ProductType"))) {
+                return CFStringCreateWithCString(kCFAllocatorDefault, s.machine, kCFStringEncodingUTF8);
+            }
+            if (s.board[0] && CFEqual(key, CFSTR("HWModelStr"))) {
+                return CFStringCreateWithCString(kCFAllocatorDefault, s.board, kCFStringEncodingUTF8);
+            }
+            if (s.deviceModel[0] && CFEqual(key, CFSTR("DeviceClass"))) {
+                return CFStringCreateWithCString(kCFAllocatorDefault, s.deviceModel, kCFStringEncodingUTF8);
+            }
+        }
+    }
+
+    os_unfair_lock_lock(&gDynSymLock);
+    CFTypeRef (*fn)(CFStringRef) = orig_MGCopyAnswer;
+    os_unfair_lock_unlock(&gDynSymLock);
+
+    return fn ? fn(key) : NULL;
+}
+
 static Boolean hook_SCNetworkReachabilityGetFlags(SCNetworkReachabilityRef target, SCNetworkReachabilityFlags *flags) {
     Boolean ok = orig_SCNetworkReachabilityGetFlags(target, flags);
     if (ok && flags) {
-        AMHookState s = snapshotState();
-        if (s.enabled && s.networkMode != 0) {
-            *flags |= kSCNetworkReachabilityFlagsReachable;
-            *flags &= ~kSCNetworkReachabilityFlagsConnectionRequired;
-            if (s.networkMode == 1) {
-                *flags |= kSCNetworkReachabilityFlagsIsWWAN;
-            } else if (s.networkMode == 2) {
-                *flags &= ~kSCNetworkReachabilityFlagsIsWWAN;
+        applyFakeReachabilityFlags(flags);
+    }
+    return ok;
+}
+
+static void am_reachability_trampoline(SCNetworkReachabilityRef target, SCNetworkReachabilityFlags flags, void *info) {
+    SCNetworkReachabilityCallBack origCallout = NULL;
+    os_unfair_lock_lock(&gReachLock);
+    if (gReachCallbackMap) {
+        origCallout = (SCNetworkReachabilityCallBack)CFDictionaryGetValue(gReachCallbackMap, target);
+    }
+    os_unfair_lock_unlock(&gReachLock);
+
+    applyFakeReachabilityFlags(&flags);
+    if (origCallout) {
+        origCallout(target, flags, info);
+    }
+}
+
+static Boolean hook_SCNetworkReachabilitySetCallback(SCNetworkReachabilityRef target,
+                                                     SCNetworkReachabilityCallBack callout,
+                                                     SCNetworkReachabilityContext *context) {
+    if (!target) {
+        return orig_SCNetworkReachabilitySetCallback(target, callout, context);
+    }
+
+    SCNetworkReachabilityCallBack prevCallout = NULL;
+    os_unfair_lock_lock(&gReachLock);
+    if (!gReachCallbackMap) {
+        gReachCallbackMap = CFDictionaryCreateMutable(kCFAllocatorDefault, 0, NULL, NULL);
+    }
+    if (gReachCallbackMap) {
+        prevCallout = (SCNetworkReachabilityCallBack)CFDictionaryGetValue(gReachCallbackMap, target);
+        if (callout) {
+            CFDictionarySetValue(gReachCallbackMap, target, (const void *)callout);
+        } else {
+            CFDictionaryRemoveValue(gReachCallbackMap, target);
+        }
+    }
+    os_unfair_lock_unlock(&gReachLock);
+
+    SCNetworkReachabilityCallBack forward = callout ? am_reachability_trampoline : NULL;
+    Boolean ok = orig_SCNetworkReachabilitySetCallback(target, forward, context);
+    if (!ok) {
+        os_unfair_lock_lock(&gReachLock);
+        if (gReachCallbackMap) {
+            if (prevCallout) {
+                CFDictionarySetValue(gReachCallbackMap, target, (const void *)prevCallout);
+            } else {
+                CFDictionaryRemoveValue(gReachCallbackMap, target);
             }
         }
+        os_unfair_lock_unlock(&gReachLock);
     }
     return ok;
 }
@@ -248,7 +361,75 @@ static bool hook_nw_path_uses_interface_type(void *path, int interface_type) {
             if (interface_type == 2) return false;
         }
     }
-    return orig_nw_path_uses_interface_type ? orig_nw_path_uses_interface_type(path, interface_type) : false;
+
+    os_unfair_lock_lock(&gDynSymLock);
+    bool (*fn)(void *, int) = orig_nw_path_uses_interface_type;
+    os_unfair_lock_unlock(&gDynSymLock);
+
+    return fn ? fn(path, interface_type) : false;
+}
+
+static bool hook_nw_path_is_expensive(void *path) {
+    AMHookState s = snapshotState();
+    if (s.enabled) {
+        if (s.networkMode == 1) return true;
+        if (s.networkMode == 2) return false;
+    }
+
+    os_unfair_lock_lock(&gDynSymLock);
+    bool (*fn)(void *) = orig_nw_path_is_expensive;
+    os_unfair_lock_unlock(&gDynSymLock);
+
+    return fn ? fn(path) : false;
+}
+
+static void *hook_dlsym(void *handle, const char *symbol) {
+    if (!symbol || handle == RTLD_NEXT) {
+        return orig_dlsym(handle, symbol);
+    }
+
+    if (strcmp(symbol, "sysctlbyname") == 0)                   return (void *)hook_sysctlbyname;
+    if (strcmp(symbol, "sysctl") == 0)                         return (void *)hook_sysctl;
+    if (strcmp(symbol, "uname") == 0)                          return (void *)hook_uname;
+    if (strcmp(symbol, "SCNetworkReachabilityGetFlags") == 0)  return (void *)hook_SCNetworkReachabilityGetFlags;
+    if (strcmp(symbol, "SCNetworkReachabilitySetCallback") == 0) return (void *)hook_SCNetworkReachabilitySetCallback;
+    if (strcmp(symbol, "CNCopySupportedInterfaces") == 0)      return (void *)hook_CNCopySupportedInterfaces;
+    if (strcmp(symbol, "CNCopyCurrentNetworkInfo") == 0)       return (void *)hook_CNCopyCurrentNetworkInfo;
+
+    if (strcmp(symbol, "nw_path_uses_interface_type") == 0) {
+        void *realSym = orig_dlsym(handle, symbol);
+        if (!realSym) return NULL;
+        os_unfair_lock_lock(&gDynSymLock);
+        if (!orig_nw_path_uses_interface_type) {
+            orig_nw_path_uses_interface_type = (bool (*)(void *, int))realSym;
+        }
+        os_unfair_lock_unlock(&gDynSymLock);
+        return (void *)hook_nw_path_uses_interface_type;
+    }
+
+    if (strcmp(symbol, "nw_path_is_expensive") == 0) {
+        void *realSym = orig_dlsym(handle, symbol);
+        if (!realSym) return NULL;
+        os_unfair_lock_lock(&gDynSymLock);
+        if (!orig_nw_path_is_expensive) {
+            orig_nw_path_is_expensive = (bool (*)(void *))realSym;
+        }
+        os_unfair_lock_unlock(&gDynSymLock);
+        return (void *)hook_nw_path_is_expensive;
+    }
+
+    if (strcmp(symbol, "MGCopyAnswer") == 0) {
+        void *realSym = orig_dlsym(handle, symbol);
+        if (!realSym) return NULL;
+        os_unfair_lock_lock(&gDynSymLock);
+        if (!orig_MGCopyAnswer) {
+            orig_MGCopyAnswer = (CFTypeRef (*)(CFStringRef))realSym;
+        }
+        os_unfair_lock_unlock(&gDynSymLock);
+        return (void *)hook_MGCopyAnswer;
+    }
+
+    return orig_dlsym(handle, symbol);
 }
 
 // ================= 4. Objective-C 层 Hook 实现 =================
@@ -267,6 +448,24 @@ static NSString *hook_UIDevice_localizedModel(id self, SEL _cmd) {
         return [NSString stringWithUTF8String:s.deviceModel];
     }
     return orig_UIDevice_localizedModel(self, _cmd);
+}
+
+static NSString *hook_UIDevice_name(id self, SEL _cmd) {
+    NSString *realName = orig_UIDevice_name ? orig_UIDevice_name(self, _cmd) : nil;
+    AMHookState s = snapshotState();
+    if (s.enabled && s.deviceModel[0]) {
+        NSString *targetModel = [NSString stringWithUTF8String:s.deviceModel];
+        if ([targetModel rangeOfString:@"iPad" options:NSCaseInsensitiveSearch].location != NSNotFound) {
+            if (!realName.length || [realName rangeOfString:@"iPhone" options:NSCaseInsensitiveSearch].location != NSNotFound) {
+                return @"iPad";
+            }
+        } else if ([targetModel rangeOfString:@"iPhone" options:NSCaseInsensitiveSearch].location != NSNotFound) {
+            if (!realName.length || [realName rangeOfString:@"iPad" options:NSCaseInsensitiveSearch].location != NSNotFound) {
+                return @"iPhone";
+            }
+        }
+    }
+    return realName;
 }
 
 static NSDictionary *hook_CT_serviceRadioTech(id self, SEL _cmd) {
@@ -295,6 +494,31 @@ static NSString *hook_CT_currentRadioTech(id self, SEL _cmd) {
     return orig_CT_currentRadioTech ? orig_CT_currentRadioTech(self, _cmd) : nil;
 }
 
+static NSString *hook_CT_dataServiceIdentifier(id self, SEL _cmd) {
+    NSString *realId = orig_CT_dataServiceIdentifier ? orig_CT_dataServiceIdentifier(self, _cmd) : nil;
+    AMHookState s = snapshotState();
+    NSString *tech = snapshotRadioTech();
+    if (s.enabled && s.networkMode == 1 && tech.length > 0 && realId.length == 0) {
+        return @"0000000100000001";
+    }
+    return realId;
+}
+
+static void hook_NEHotspot_fetch(id self, SEL _cmd, void (^completionHandler)(id)) {
+    AMHookState s = snapshotState();
+    if (s.enabled && s.networkMode == 1) {
+        if (completionHandler) {
+            completionHandler(nil);
+        }
+        return;
+    }
+    if (orig_NEHotspot_fetch) {
+        orig_NEHotspot_fetch(self, _cmd, completionHandler);
+    } else if (completionHandler) {
+        completionHandler(nil);
+    }
+}
+
 static void swizzleInstanceMethod(Class cls, SEL sel, IMP newImp, IMP *outOrigImp) {
     if (!cls) return;
     Method m = class_getInstanceMethod(cls, sel);
@@ -305,27 +529,50 @@ static void swizzleInstanceMethod(Class cls, SEL sel, IMP newImp, IMP *outOrigIm
     }
 }
 
+static void swizzleClassMethod(Class cls, SEL sel, IMP newImp, IMP *outOrigImp) {
+    if (!cls) return;
+    Class metaCls = object_getClass((id)cls);
+    if (!metaCls) return;
+    Method m = class_getInstanceMethod(metaCls, sel);
+    if (!m) return;
+    if (outOrigImp) *outOrigImp = method_getImplementation(m);
+    if (!class_addMethod(metaCls, sel, newImp, method_getTypeEncoding(m))) {
+        method_setImplementation(m, newImp);
+    }
+}
+
 // ================= 5. 统一安装入口 =================
 
 void AMHooksInstall(void) {
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
+        orig_dlsym = dlsym;
         orig_sysctlbyname = sysctlbyname;
         orig_sysctl = sysctl;
         orig_uname = uname;
         orig_SCNetworkReachabilityGetFlags = SCNetworkReachabilityGetFlags;
+        orig_SCNetworkReachabilitySetCallback = SCNetworkReachabilitySetCallback;
         orig_CNCopySupportedInterfaces = CNCopySupportedInterfaces;
         orig_CNCopyCurrentNetworkInfo = CNCopyCurrentNetworkInfo;
-        orig_nw_path_uses_interface_type = (bool (*)(void *, int))dlsym(RTLD_DEFAULT, "nw_path_uses_interface_type");
+
+        os_unfair_lock_lock(&gDynSymLock);
+        orig_nw_path_uses_interface_type = (bool (*)(void *, int))orig_dlsym(RTLD_DEFAULT, "nw_path_uses_interface_type");
+        orig_nw_path_is_expensive = (bool (*)(void *))orig_dlsym(RTLD_DEFAULT, "nw_path_is_expensive");
+        orig_MGCopyAnswer = (CFTypeRef (*)(CFStringRef))orig_dlsym(RTLD_DEFAULT, "MGCopyAnswer");
+        os_unfair_lock_unlock(&gDynSymLock);
 
         struct am_rebinding rebs[] = {
+            { "dlsym", (void *)hook_dlsym, NULL },
             { "sysctlbyname", (void *)hook_sysctlbyname, NULL },
             { "sysctl", (void *)hook_sysctl, NULL },
             { "uname", (void *)hook_uname, NULL },
+            { "MGCopyAnswer", (void *)hook_MGCopyAnswer, NULL },
             { "SCNetworkReachabilityGetFlags", (void *)hook_SCNetworkReachabilityGetFlags, NULL },
+            { "SCNetworkReachabilitySetCallback", (void *)hook_SCNetworkReachabilitySetCallback, NULL },
             { "CNCopySupportedInterfaces", (void *)hook_CNCopySupportedInterfaces, NULL },
             { "CNCopyCurrentNetworkInfo", (void *)hook_CNCopyCurrentNetworkInfo, NULL },
             { "nw_path_uses_interface_type", (void *)hook_nw_path_uses_interface_type, NULL },
+            { "nw_path_is_expensive", (void *)hook_nw_path_is_expensive, NULL },
         };
         am_rebind_symbols(rebs, sizeof(rebs) / sizeof(rebs[0]));
 
@@ -333,10 +580,24 @@ void AMHooksInstall(void) {
                               (IMP)hook_UIDevice_model, (IMP *)&orig_UIDevice_model);
         swizzleInstanceMethod([UIDevice class], @selector(localizedModel),
                               (IMP)hook_UIDevice_localizedModel, (IMP *)&orig_UIDevice_localizedModel);
+        swizzleInstanceMethod([UIDevice class], @selector(name),
+                              (IMP)hook_UIDevice_name, (IMP *)&orig_UIDevice_name);
 
         swizzleInstanceMethod([CTTelephonyNetworkInfo class], @selector(serviceCurrentRadioAccessTechnology),
                               (IMP)hook_CT_serviceRadioTech, (IMP *)&orig_CT_serviceRadioTech);
         swizzleInstanceMethod([CTTelephonyNetworkInfo class], @selector(currentRadioAccessTechnology),
                               (IMP)hook_CT_currentRadioTech, (IMP *)&orig_CT_currentRadioTech);
+        swizzleInstanceMethod([CTTelephonyNetworkInfo class], @selector(dataServiceIdentifier),
+                              (IMP)hook_CT_dataServiceIdentifier, (IMP *)&orig_CT_dataServiceIdentifier);
+
+        Class hotspotCls = NSClassFromString(@"NEHotspotNetwork");
+        if (hotspotCls) {
+            swizzleClassMethod(hotspotCls, NSSelectorFromString(@"fetchCurrentWithCompletionHandler:"),
+                               (IMP)hook_NEHotspot_fetch, (IMP *)&orig_NEHotspot_fetch);
+        }
+
+        os_unfair_lock_lock(&gStateLock);
+        gHooksInstalled = YES;
+        os_unfair_lock_unlock(&gStateLock);
     });
 }
