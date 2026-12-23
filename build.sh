@@ -20,6 +20,7 @@ xcrun -sdk iphoneos clang \
   -install_name @rpath/AppMaskJailed.dylib \
   -framework Foundation \
   -framework UIKit \
+  -framework CoreGraphics \
   -framework CoreTelephony \
   -framework SystemConfiguration \
   src/fishhook_safe.c \
