@@ -1,0 +1,19 @@
+#!/bin/sh
+set -e
+
+ROOT_PREFIX=""
+if [ -n "$DPKG_ROOT" ]; then
+    ROOT_PREFIX="$DPKG_ROOT"
+fi
+
+PREFS_DIR="$ROOT_PREFIX/var/mobile/Library/Preferences"
+mkdir -p "$PREFS_DIR" 2>/dev/null || true
+chown mobile:mobile "$PREFS_DIR" 2>/dev/null || true
+chmod 755 "$PREFS_DIR" 2>/dev/null || true
+
+APP_PATH="$ROOT_PREFIX/Applications/AppMaskApp.app"
+if command -v uicache >/dev/null 2>&1; then
+    uicache -p "$APP_PATH" 2>/dev/null || uicache -a 2>/dev/null || true
+fi
+
+exit 0
