@@ -165,6 +165,8 @@ void AMHooksApplyConfig(NSDictionary<NSString *, id> *cfg) {
             }
         });
     }
+}
+
 
 // ================= 2. 真实设备信息读取（绕过伪装） =================
 
