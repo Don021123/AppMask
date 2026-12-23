@@ -1,7 +1,9 @@
 #import <Foundation/Foundation.h>
+#import "AMStealth.h"
 
 NS_ASSUME_NONNULL_BEGIN
 
+AM_HIDDEN
 @interface AMConfig : NSObject
 
 + (instancetype)shared;
