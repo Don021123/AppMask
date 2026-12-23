@@ -549,33 +549,6 @@ static void hook_dyld_register_func_for_add_image(void (*func)(const struct mach
 
 static void *hook_dlsym(void *handle, const char *symbol) {
     if (!symbol || handle == RTLD_NEXT) {
-    if (strcmp(symbol, "_dyld_image_count") == 0)                   return (void *)hook_dyld_image_count;
-    if (strcmp(symbol, "_dyld_get_image_header") == 0)              return (void *)hook_dyld_get_image_header;
-    if (strcmp(symbol, "_dyld_get_image_vmaddr_slide") == 0)        return (void *)hook_dyld_get_image_vmaddr_slide;
-    if (strcmp(symbol, "_dyld_get_image_name") == 0)                return (void *)hook_dyld_get_image_name;
-    if (strcmp(symbol, "_dyld_register_func_for_add_image") == 0)   return (void *)hook_dyld_register_func_for_add_image;
-
-    if (strcmp(symbol, "nw_interface_get_type") == 0) {
-        void *realSym = orig_dlsym(handle, symbol);
-        if (!realSym) return NULL;
-        os_unfair_lock_lock(&gDynSymLock);
-        if (!orig_nw_interface_get_type) {
-            orig_nw_interface_get_type = (int (*)(void *))realSym;
-        }
-        os_unfair_lock_unlock(&gDynSymLock);
-        return (void *)hook_nw_interface_get_type;
-    }
-
-    if (strcmp(symbol, "MGCopyAnswerWithError") == 0) {
-        void *realSym = orig_dlsym(handle, symbol);
-        if (!realSym) return NULL;
-        os_unfair_lock_lock(&gDynSymLock);
-        if (!orig_MGCopyAnswerWithError) {
-            orig_MGCopyAnswerWithError = (CFTypeRef (*)(CFStringRef, int *))realSym;
-        }
-        os_unfair_lock_unlock(&gDynSymLock);
-        return (void *)hook_MGCopyAnswerWithError;
-    }
         return orig_dlsym(handle, symbol);
     }
 
@@ -619,7 +592,33 @@ static void *hook_dlsym(void *handle, const char *symbol) {
         os_unfair_lock_unlock(&gDynSymLock);
         return (void *)hook_MGCopyAnswer;
     }
+if (strcmp(symbol, "_dyld_image_count") == 0)                   return (void *)hook_dyld_image_count;
+    if (strcmp(symbol, "_dyld_get_image_header") == 0)              return (void *)hook_dyld_get_image_header;
+    if (strcmp(symbol, "_dyld_get_image_vmaddr_slide") == 0)        return (void *)hook_dyld_get_image_vmaddr_slide;
+    if (strcmp(symbol, "_dyld_get_image_name") == 0)                return (void *)hook_dyld_get_image_name;
+    if (strcmp(symbol, "_dyld_register_func_for_add_image") == 0)   return (void *)hook_dyld_register_func_for_add_image;
 
+    if (strcmp(symbol, "nw_interface_get_type") == 0) {
+        void *realSym = orig_dlsym(handle, symbol);
+        if (!realSym) return NULL;
+        os_unfair_lock_lock(&gDynSymLock);
+        if (!orig_nw_interface_get_type) {
+            orig_nw_interface_get_type = (int (*)(void *))realSym;
+        }
+        os_unfair_lock_unlock(&gDynSymLock);
+        return (void *)hook_nw_interface_get_type;
+    }
+
+    if (strcmp(symbol, "MGCopyAnswerWithError") == 0) {
+        void *realSym = orig_dlsym(handle, symbol);
+        if (!realSym) return NULL;
+        os_unfair_lock_lock(&gDynSymLock);
+        if (!orig_MGCopyAnswerWithError) {
+            orig_MGCopyAnswerWithError = (CFTypeRef (*)(CFStringRef, int *))realSym;
+        }
+        os_unfair_lock_unlock(&gDynSymLock);
+        return (void *)hook_MGCopyAnswerWithError;
+   }
     return orig_dlsym(handle, symbol);
 }
 
