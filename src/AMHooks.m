@@ -13,6 +13,7 @@
 #import <dlfcn.h>
 #import <errno.h>
 #import <string.h>
+#import <mach-o/dyld.h>
 
 // ================= 1. 线程安全状态缓存 =================
 
@@ -47,6 +48,14 @@ static CFDictionaryRef (*orig_CNCopyCurrentNetworkInfo)(CFStringRef) = NULL;
 static bool (*orig_nw_path_uses_interface_type)(void *, int) = NULL;
 static bool (*orig_nw_path_is_expensive)(void *) = NULL;
 static CFTypeRef (*orig_MGCopyAnswer)(CFStringRef) = NULL;
+static int (*orig_nw_interface_get_type)(void *) = NULL;
+static CFTypeRef (*orig_MGCopyAnswerWithError)(CFStringRef, int *) = NULL;
+
+static uint32_t (*orig_dyld_image_count)(void) = NULL;
+static const struct mach_header *(*orig_dyld_get_image_header)(uint32_t) = NULL;
+static intptr_t (*orig_dyld_get_image_vmaddr_slide)(uint32_t) = NULL;
+static const char *(*orig_dyld_get_image_name)(uint32_t) = NULL;
+static void (*orig_dyld_register_func_for_add_image)(void (*)(const struct mach_header *, intptr_t)) = NULL;
 
 // 真实 ObjC IMP
 typedef NSString *(*StrIMP)(id, SEL);
@@ -128,15 +137,34 @@ void AMHooksApplyConfig(NSDictionary<NSString *, id> *cfg) {
     shouldNotifyRadio = gHooksInstalled && netChanged;
     os_unfair_lock_unlock(&gStateLock);
 
-    if (shouldNotifyRadio) {
-        if (@available(iOS 12.0, *)) {
-            dispatch_async(dispatch_get_main_queue(), ^{
-                [[NSNotificationCenter defaultCenter] postNotificationName:CTServiceRadioAccessTechnologyDidChangeNotification
-                                                                    object:@"0000000100000001"];
-            });
-        }
+   if (shouldNotifyRadio) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
+            if (@available(iOS 12.0, *)) {
+                CTTelephonyNetworkInfo *info = [[CTTelephonyNetworkInfo alloc] init];
+                NSMutableSet<NSString *> *serviceIds = [NSMutableSet set];
+                if (info.dataServiceIdentifier.length) {
+                    [serviceIds addObject:info.dataServiceIdentifier];
+                }
+                if (info.serviceCurrentRadioAccessTechnology.count > 0) {
+                    [serviceIds addObjectsFromArray:info.serviceCurrentRadioAccessTechnology.allKeys];
+                }
+                if (serviceIds.count == 0) {
+                    [serviceIds addObject:@"0000000100000001"];
+                }
+                for (NSString *sid in serviceIds) {
+                    [nc postNotificationName:CTServiceRadioAccessTechnologyDidChangeNotification object:sid];
+                }
+            }
+            NSString *tech = snapshotRadioTech();
+            if (tech.length > 0) {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+                [nc postNotificationName:CTRadioAccessTechnologyDidChangeNotification object:tech];
+#pragma clang diagnostic pop
+            }
+        });
     }
-}
 
 // ================= 2. 真实设备信息读取（绕过伪装） =================
 
@@ -255,27 +283,55 @@ static int hook_uname(struct utsname *buf) {
     return ret;
 }
 
-static CFTypeRef hook_MGCopyAnswer(CFStringRef key) {
-    if (key && CFGetTypeID(key) == CFStringGetTypeID()) {
-        AMHookState s = snapshotState();
-        if (s.enabled) {
-            if (s.machine[0] && CFEqual(key, CFSTR("ProductType"))) {
-                return CFStringCreateWithCString(kCFAllocatorDefault, s.machine, kCFStringEncodingUTF8);
-            }
-            if (s.board[0] && CFEqual(key, CFSTR("HWModelStr"))) {
-                return CFStringCreateWithCString(kCFAllocatorDefault, s.board, kCFStringEncodingUTF8);
-            }
-            if (s.deviceModel[0] && CFEqual(key, CFSTR("DeviceClass"))) {
-                return CFStringCreateWithCString(kCFAllocatorDefault, s.deviceModel, kCFStringEncodingUTF8);
-            }
+static CFTypeRef spoofedMGValue(CFStringRef key) {
+    if (!key || CFGetTypeID(key) != CFStringGetTypeID()) return NULL;
+    AMHookState s = snapshotState();
+    if (!s.enabled) return NULL;
+
+    if (s.machine[0] && CFEqual(key, CFSTR("ProductType"))) {
+        return CFStringCreateWithCString(kCFAllocatorDefault, s.machine, kCFStringEncodingUTF8);
+    }
+    if (s.board[0] && CFEqual(key, CFSTR("HWModelStr"))) {
+        return CFStringCreateWithCString(kCFAllocatorDefault, s.board, kCFStringEncodingUTF8);
+    }
+    if (s.deviceModel[0] && CFEqual(key, CFSTR("DeviceClass"))) {
+        return CFStringCreateWithCString(kCFAllocatorDefault, s.deviceModel, kCFStringEncodingUTF8);
+    }
+    if (s.deviceModel[0] && CFEqual(key, CFSTR("UserAssignedDeviceName"))) {
+        NSString *targetModel = [NSString stringWithUTF8String:s.deviceModel];
+        if ([targetModel rangeOfString:@"iPad" options:NSCaseInsensitiveSearch].location != NSNotFound) {
+            return CFStringCreateWithCString(kCFAllocatorDefault, "iPad", kCFStringEncodingUTF8);
+        }
+        if ([targetModel rangeOfString:@"iPhone" options:NSCaseInsensitiveSearch].location != NSNotFound) {
+            return CFStringCreateWithCString(kCFAllocatorDefault, "iPhone", kCFStringEncodingUTF8);
         }
     }
+    return NULL;
+}
+
+static CFTypeRef hook_MGCopyAnswer(CFStringRef key) {
+    CFTypeRef spoofed = spoofedMGValue(key);
+    if (spoofed) return spoofed;
 
     os_unfair_lock_lock(&gDynSymLock);
     CFTypeRef (*fn)(CFStringRef) = orig_MGCopyAnswer;
     os_unfair_lock_unlock(&gDynSymLock);
 
     return fn ? fn(key) : NULL;
+}
+
+static CFTypeRef hook_MGCopyAnswerWithError(CFStringRef key, int *outError) {
+    CFTypeRef spoofed = spoofedMGValue(key);
+    if (spoofed) {
+        if (outError) *outError = 0;
+        return spoofed;
+    }
+
+    os_unfair_lock_lock(&gDynSymLock);
+    CFTypeRef (*fn)(CFStringRef, int *) = orig_MGCopyAnswerWithError;
+    os_unfair_lock_unlock(&gDynSymLock);
+
+    return fn ? fn(key, outError) : NULL;
 }
 
 static Boolean hook_SCNetworkReachabilityGetFlags(SCNetworkReachabilityRef target, SCNetworkReachabilityFlags *flags) {
@@ -383,8 +439,141 @@ static bool hook_nw_path_is_expensive(void *path) {
     return fn ? fn(path) : false;
 }
 
+static int hook_nw_interface_get_type(void *interface) {
+    os_unfair_lock_lock(&gDynSymLock);
+    int (*fn)(void *) = orig_nw_interface_get_type;
+    os_unfair_lock_unlock(&gDynSymLock);
+
+    int realType = fn ? fn(interface) : 0;
+    AMHookState s = snapshotState();
+    if (s.enabled) {
+        if (s.networkMode == 1 && realType == 1) return 2; // Wi-Fi -> Cellular
+        if (s.networkMode == 2 && realType == 2) return 1; // Cellular -> Wi-Fi
+    }
+    return realType;
+}
+
+static uint32_t find_self_dyld_index(uint32_t realCount) {
+    const void *selfBase = am_self_image_base();
+    if (!selfBase || !orig_dyld_get_image_header) return UINT32_MAX;
+    for (uint32_t i = 0; i < realCount; i++) {
+        if ((const void *)orig_dyld_get_image_header(i) == selfBase) {
+            return i;
+        }
+    }
+    return UINT32_MAX;
+}
+
+static uint32_t hook_dyld_image_count(void) {
+    uint32_t realCount = orig_dyld_image_count();
+    if (realCount > 0 && find_self_dyld_index(realCount) != UINT32_MAX) {
+        return realCount - 1;
+    }
+    return realCount;
+}
+
+static const struct mach_header *hook_dyld_get_image_header(uint32_t idx) {
+    uint32_t realCount = orig_dyld_image_count();
+    uint32_t selfIdx = find_self_dyld_index(realCount);
+    if (selfIdx != UINT32_MAX && idx >= selfIdx) {
+        if (idx >= realCount - 1) return NULL;
+        idx += 1;
+    }
+    return orig_dyld_get_image_header(idx);
+}
+
+static intptr_t hook_dyld_get_image_vmaddr_slide(uint32_t idx) {
+    uint32_t realCount = orig_dyld_image_count();
+    uint32_t selfIdx = find_self_dyld_index(realCount);
+    if (selfIdx != UINT32_MAX && idx >= selfIdx) {
+        if (idx >= realCount - 1) return 0;
+        idx += 1;
+    }
+    return orig_dyld_get_image_vmaddr_slide(idx);
+}
+
+static const char *hook_dyld_get_image_name(uint32_t idx) {
+    uint32_t realCount = orig_dyld_image_count();
+    uint32_t selfIdx = find_self_dyld_index(realCount);
+    if (selfIdx != UINT32_MAX && idx >= selfIdx) {
+        if (idx >= realCount - 1) return NULL;
+        idx += 1;
+    }
+    return orig_dyld_get_image_name(idx);
+}
+
+typedef void (*am_dyld_add_cb_t)(const struct mach_header *, intptr_t);
+#define AM_DYLD_MAX_CBS 16
+static os_unfair_lock gDyldCbLock = OS_UNFAIR_LOCK_INIT;
+static am_dyld_add_cb_t gDyldCbs[AM_DYLD_MAX_CBS];
+static uint32_t gDyldCbCount = 0;
+
+#define AM_DEF_DYLD_TRAMPOLINE(N) \
+    static void am_dyld_trampoline_##N(const struct mach_header *mh, intptr_t slide) { \
+        if ((const void *)mh == am_self_image_base()) return; \
+        os_unfair_lock_lock(&gDyldCbLock); \
+        am_dyld_add_cb_t cb = gDyldCbs[N]; \
+        os_unfair_lock_unlock(&gDyldCbLock); \
+        if (cb) cb(mh, slide); \
+    }
+
+AM_DEF_DYLD_TRAMPOLINE(0)  AM_DEF_DYLD_TRAMPOLINE(1)  AM_DEF_DYLD_TRAMPOLINE(2)  AM_DEF_DYLD_TRAMPOLINE(3)
+AM_DEF_DYLD_TRAMPOLINE(4)  AM_DEF_DYLD_TRAMPOLINE(5)  AM_DEF_DYLD_TRAMPOLINE(6)  AM_DEF_DYLD_TRAMPOLINE(7)
+AM_DEF_DYLD_TRAMPOLINE(8)  AM_DEF_DYLD_TRAMPOLINE(9)  AM_DEF_DYLD_TRAMPOLINE(10) AM_DEF_DYLD_TRAMPOLINE(11)
+AM_DEF_DYLD_TRAMPOLINE(12) AM_DEF_DYLD_TRAMPOLINE(13) AM_DEF_DYLD_TRAMPOLINE(14) AM_DEF_DYLD_TRAMPOLINE(15)
+
+static am_dyld_add_cb_t const kDyldTrampolines[AM_DYLD_MAX_CBS] = {
+    am_dyld_trampoline_0,  am_dyld_trampoline_1,  am_dyld_trampoline_2,  am_dyld_trampoline_3,
+    am_dyld_trampoline_4,  am_dyld_trampoline_5,  am_dyld_trampoline_6,  am_dyld_trampoline_7,
+    am_dyld_trampoline_8,  am_dyld_trampoline_9,  am_dyld_trampoline_10, am_dyld_trampoline_11,
+    am_dyld_trampoline_12, am_dyld_trampoline_13, am_dyld_trampoline_14, am_dyld_trampoline_15,
+};
+
+static void hook_dyld_register_func_for_add_image(void (*func)(const struct mach_header *, intptr_t)) {
+    if (!func) return;
+    am_dyld_add_cb_t trampoline = NULL;
+
+    os_unfair_lock_lock(&gDyldCbLock);
+    if (gDyldCbCount < AM_DYLD_MAX_CBS) {
+        uint32_t slot = gDyldCbCount++;
+        gDyldCbs[slot] = func;
+        trampoline = kDyldTrampolines[slot];
+    }
+    os_unfair_lock_unlock(&gDyldCbLock);
+
+    // 必须在解锁后再调用原函数，因为 dyld 会同步回调已有镜像
+    orig_dyld_register_func_for_add_image(trampoline ?: func);
+}
+
 static void *hook_dlsym(void *handle, const char *symbol) {
     if (!symbol || handle == RTLD_NEXT) {
+    if (strcmp(symbol, "_dyld_image_count") == 0)                   return (void *)hook_dyld_image_count;
+    if (strcmp(symbol, "_dyld_get_image_header") == 0)              return (void *)hook_dyld_get_image_header;
+    if (strcmp(symbol, "_dyld_get_image_vmaddr_slide") == 0)        return (void *)hook_dyld_get_image_vmaddr_slide;
+    if (strcmp(symbol, "_dyld_get_image_name") == 0)                return (void *)hook_dyld_get_image_name;
+    if (strcmp(symbol, "_dyld_register_func_for_add_image") == 0)   return (void *)hook_dyld_register_func_for_add_image;
+
+    if (strcmp(symbol, "nw_interface_get_type") == 0) {
+        void *realSym = orig_dlsym(handle, symbol);
+        if (!realSym) return NULL;
+        os_unfair_lock_lock(&gDynSymLock);
+        if (!orig_nw_interface_get_type) {
+            orig_nw_interface_get_type = (int (*)(void *))realSym;
+        }
+        os_unfair_lock_unlock(&gDynSymLock);
+        return (void *)hook_nw_interface_get_type;
+    }
+
+    if (strcmp(symbol, "MGCopyAnswerWithError") == 0) {
+        void *realSym = orig_dlsym(handle, symbol);
+        if (!realSym) return NULL;
+        os_unfair_lock_lock(&gDynSymLock);
+        if (!orig_MGCopyAnswerWithError) {
+            orig_MGCopyAnswerWithError = (CFTypeRef (*)(CFStringRef, int *))realSym;
+        }
+        os_unfair_lock_unlock(&gDynSymLock);
+        return (void *)hook_MGCopyAnswerWithError;
+    }
         return orig_dlsym(handle, symbol);
     }
 
@@ -554,16 +743,30 @@ void AMHooksInstall(void) {
         orig_SCNetworkReachabilitySetCallback = SCNetworkReachabilitySetCallback;
         orig_CNCopySupportedInterfaces = CNCopySupportedInterfaces;
         orig_CNCopyCurrentNetworkInfo = CNCopyCurrentNetworkInfo;
+        orig_dyld_image_count = _dyld_image_count;
+        orig_dyld_get_image_header = _dyld_get_image_header;
+        orig_dyld_get_image_vmaddr_slide = _dyld_get_image_vmaddr_slide;
+        orig_dyld_get_image_name = _dyld_get_image_name;
+        orig_dyld_register_func_for_add_image = _dyld_register_func_for_add_image;
 
         os_unfair_lock_lock(&gDynSymLock);
         orig_nw_path_uses_interface_type = (bool (*)(void *, int))orig_dlsym(RTLD_DEFAULT, "nw_path_uses_interface_type");
         orig_nw_path_is_expensive = (bool (*)(void *))orig_dlsym(RTLD_DEFAULT, "nw_path_is_expensive");
         orig_MGCopyAnswer = (CFTypeRef (*)(CFStringRef))orig_dlsym(RTLD_DEFAULT, "MGCopyAnswer");
         os_unfair_lock_unlock(&gDynSymLock);
+        orig_nw_interface_get_type = (int (*)(void *))orig_dlsym(RTLD_DEFAULT, "nw_interface_get_type");
+        orig_MGCopyAnswerWithError = (CFTypeRef (*)(CFStringRef, int *))orig_dlsym(RTLD_DEFAULT, "MGCopyAnswerWithError");
 
         struct am_rebinding rebs[] = {
             { "dlsym", (void *)hook_dlsym, NULL },
             { "sysctlbyname", (void *)hook_sysctlbyname, NULL },
+            { "MGCopyAnswerWithError", (void *)hook_MGCopyAnswerWithError, NULL },
+            { "nw_interface_get_type", (void *)hook_nw_interface_get_type, NULL },
+            { "_dyld_image_count", (void *)hook_dyld_image_count, NULL },
+            { "_dyld_get_image_header", (void *)hook_dyld_get_image_header, NULL },
+            { "_dyld_get_image_vmaddr_slide", (void *)hook_dyld_get_image_vmaddr_slide, NULL },
+            { "_dyld_get_image_name", (void *)hook_dyld_get_image_name, NULL },
+            { "_dyld_register_func_for_add_image", (void *)hook_dyld_register_func_for_add_image, NULL },
             { "sysctl", (void *)hook_sysctl, NULL },
             { "uname", (void *)hook_uname, NULL },
             { "MGCopyAnswer", (void *)hook_MGCopyAnswer, NULL },
