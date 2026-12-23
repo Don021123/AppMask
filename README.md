@@ -1,23 +1,31 @@
-# AppMask v1.1.0 (RootHide)
+# AppMaskJailed (TrollFools 免越狱注入版)
 
-适用于 **iOS 15–17+ / Dopamine-roothide** 的分应用机型与网络伪装工具：
-- **`AppMaskTweak` (`AppMask.dylib`)**：仅对配置中启用的目标 App 生效，C 层与 Objective-C 层联动伪装，自动跳过所有 `com.apple.*` 系统进程及管理 App 自身。
-- **`AppMaskApp` (`AppMaskApp.app`)**：桌面独立管理 App，支持查看当前设备真实参数、搜索/筛选已安装 App、一键套用预设（含“仅改机型/不改系统防闪退”和“完整机型+系统”两类预设）、切换蜂窝/Wi-Fi 伪装并终止目标 App 进程。
+无需越狱框架（无 Theos / Substrate / ElleKit / RootHide 依赖），使用原生 `clang` 编译的独立 `arm64` 动态库，可直接通过 **TrollFools** 原地注入目标 App（如 QQ），不开启多巴胺白名单即可独立运行。
 
-## v1.1.0 针对 RootHide 实机落地的改进
-1. **补齐实机必需的 Entitlements**：新增 `com.apple.private.coreservices.canmaplsdatabase`、`com.apple.private.mobileinstall.allowedSPI`（确保 iOS 17 下完整读取已安装 App 列表）、`com.apple.multitasking.termination`（确保一键结束目标 App 进程生效）及 `com.apple.security.exception.files.absolute-path.read-write`。
-2. **修正 `control` 依赖字段**：改为 `Depends: firmware (>= 15.0)`，避免部分 RootHide / ElleKit 环境下因 `mobilesubstrate` 依赖名不一致导致 Sileo 报错。
-3. **预设目录权限与真实参数展示**：`postinst` 自动确保隐根目录 `Preferences` 归属 `mobile:mobile`，App 首页顶部直接展示当前真实 `hw.machine`、`iOS` 版本与当前网络状态。
+## 核心特性
+- **全局手势呼出配置面板**：在目标 App 任意页面**三指双击**屏幕即可弹出原生设置页面，随时切换机型、系统与网络伪装，无需写死参数。
+- **沙盒内独立持久化**：配置保存在目标 App 自身的 `Library/Application Support/AppMask/config.plist` 中，不访问隐根目录。
+- **iOS 15–17+ 安全 Hook**：
+  - C 层使用适配 iOS 17 的加固版 `fishhook`（自动跳过 dyld shared cache 与自身镜像，页对齐 `vm_protect` 保护），拦截 `sysctlbyname`、`sysctl`、`uname`、`SCNetworkReachabilityGetFlags`、`CNCopySupportedInterfaces`、`CNCopyCurrentNetworkInfo`、`nw_path_uses_interface_type`。
+  - Objective-C 层使用原生 Runtime Swizzling 拦截 `UIDevice`、`NSProcessInfo`、`CTTelephonyNetworkInfo`。
+- **防闪退预设**：内置「仅改机型（不改系统防闪退）」与「全套伪装」多组预设，并实时展示本机真实硬件与网络信息。
 
-## 打包为 `.deb`
+## 构建 `.dylib`
 
-### 方式 A：GitHub Actions 云端编译（免本地环境）
-1. 在 GitHub 新建一个仓库（建议 Private），将解压后的全部文件上传到仓库根目录（包含 `.github/workflows/build.yml`）。
-2. 进入仓库 **Actions** → **Build AppMask (RootHide)** → 点击 **Run workflow**。
-3. 构建完成后在 **Artifacts** 下载 `AppMask-RootHide-deb` 解压即得 `.deb`。
+### 方式 A：GitHub Actions 云端编译（无需本地环境，约 15 秒完成）
+1. 在 GitHub 新建仓库，上传除 `.github` 外的所有文件（`src/`、`build.sh`、`README.md`）。
+2. 在网页端新建 `.github/workflows/build.yml` 并粘贴工作流内容，提交后自动构建。
+3. 在 **Actions** → 本次运行记录底部的 **Artifacts** 下载 `AppMaskJailed-dylib`，解压即得 `AppMaskJailed.dylib`。
 
-### 方式 B：本地 RootHide Theos 编译
+### 方式 B：本地 macOS 编译
 ```bash
-make clean package FINALPACKAGE=1
+chmod +x build.sh
+./build.sh
 ```
-产物位于 `packages/com.custom.appmask_1.1.0_iphoneos-arm64e.deb`。
+产物位于 `build/AppMaskJailed.dylib`。
+
+## 使用 TrollFools 注入
+1. 将 `AppMaskJailed.dylib` 传到 iPhone。
+2. 打开 **TrollFools**，选择目标 App（例如 QQ），点击 **注入（Inject）**，选中 `AppMaskJailed.dylib`。
+3. 打开目标 App，在任意界面**三指双击屏幕**呼出配置面板。
+4. 选择预设（QQ 推荐先选「仅改机型」预设）与网络模式（5G / 4G / Wi-Fi），点击「保存并退出应用」，再手动重新打开 App 即可生效。
