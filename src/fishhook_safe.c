@@ -46,12 +46,12 @@ static os_unfair_lock g_list_lock = OS_UNFAIR_LOCK_INIT;
 static os_unfair_lock g_exec_lock = OS_UNFAIR_LOCK_INIT;
 static struct am_rebindings_entry *g_rebindings_head = NULL;
 
-static const void *self_image_base(void) {
+const void *am_self_image_base(void) {
     static const void *base = NULL;
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
         Dl_info info;
-        if (dladdr((const void *)&self_image_base, &info) && info.dli_fbase) {
+        if (dladdr((const void *)&am_self_image_base, &info) && info.dli_fbase) {
             base = info.dli_fbase;
         }
     });
@@ -188,7 +188,7 @@ static void rebind_symbols_for_image(struct am_rebindings_entry *rebindings,
                                      const struct mach_header *header,
                                      intptr_t slide) {
     if (!header || !rebindings) return;
-    if ((const void *)header == self_image_base()) return;
+    if ((const void *)header == am_self_image_base()) return;
     if ((header->flags & MH_DYLIB_IN_CACHE) != 0) return;
 
     // dladdr 在执行锁外调用，避免与 dyld 内部锁产生 AB-BA 死锁
@@ -269,8 +269,7 @@ static void _rebind_symbols_for_image(const struct mach_header *header, intptr_t
 int am_rebind_symbols(struct am_rebinding rebindings[], size_t rebindings_nel) {
     if (!rebindings || rebindings_nel == 0) return 0;
 
-    // 提前初始化自身镜像基址
-    (void)self_image_base();
+    (void)am_self_image_base();
 
     os_unfair_lock_lock(&g_list_lock);
     int retval = prepend_rebindings(&g_rebindings_head, rebindings, rebindings_nel);
