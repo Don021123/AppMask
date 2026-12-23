@@ -15,6 +15,7 @@ xcrun -sdk iphoneos clang \
   -miphoneos-version-min=15.0 \
   -dynamiclib \
   -fobjc-arc \
+  -include src/AMStealth.h
   -O2 \
   -Wall -Wno-deprecated-declarations \
   -install_name @rpath/AppMaskJailed.dylib \
